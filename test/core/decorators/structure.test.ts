@@ -1027,7 +1027,14 @@ describe('depth limit (@Nested, @ArrayOf of a DTO): the root DTO says how deep a
 
     it('a 5000-level body is stopped before it is parsed, without a stack overflow', () => {
       const input = chain(5000, (inner) => ({ children: [inner] }));
-      expect(JSON.stringify(input).length).toBeGreaterThan(50_000);
+      // Count the levels with a loop: JSON.stringify of 10,000 nested values overflows the
+      // smaller stack of Node 22 and 24.
+      interface Level {
+        children?: Level[];
+      }
+      let levels = 1;
+      for (let node = (input as Level).children?.[0]; node; node = node.children?.[0]) levels += 1;
+      expect(levels).toBe(5000);
       expect(fail(Struct_Node, input)).toEqual([
         { field: asField(repeated('children.0', 32)), code: 'TOO_DEEP', params: { max: 32 } },
       ]);
