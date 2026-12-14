@@ -1,6 +1,6 @@
 {
   "name": "nest-zod-kit",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "Readable, class-validator-style decorators on top of zod 4, with a fail-closed NestJS pipe, response allowlists, OpenAPI and bn/en error messages.",
   "keywords": [
     "nestjs",
