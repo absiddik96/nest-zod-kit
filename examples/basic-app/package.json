@@ -1,0 +1,23 @@
+{
+  "name": "nest-zod-kit-example-basic-app",
+  "private": true,
+  "description": "A minimal NestJS app (ESM, moduleResolution nodenext) that uses nest-zod-kit. Also the HTTP smoke test for the packed tarball: scripts/smoke.mjs installs the tarball in place of the local nest-zod-kit.",
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/main.js"
+  },
+  "dependencies": {
+    "@nestjs/common": "^12.5.0",
+    "@nestjs/core": "^12.5.0",
+    "@nestjs/platform-express": "^12.5.0",
+    "nest-zod-kit": "file:../..",
+    "reflect-metadata": "^0.2.0",
+    "rxjs": "^7.5.5",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "~6.0.3"
+  }
+}

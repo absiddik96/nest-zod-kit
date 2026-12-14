@@ -1,0 +1,129 @@
+name: Canary
+
+# Weekly early warning: runs the suite against the NEWEST published versions of the peers
+# (zod above all), not the versions pinned in the lockfile. A failure here means "a future
+# install will break" before any user hits it. It opens (or comments on) one issue labelled
+# `canary`; it never publishes or changes the repository.
+#
+# zod's `next`/`canary` dist-tags are stale (older than `latest`), so `latest` is the newest zod.
+
+on:
+  schedule:
+    - cron: '17 3 * * 1' # every Monday 03:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: canary
+  cancel-in-progress: true
+
+jobs:
+  canary:
+    name: Latest ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: zod
+            packages: zod@latest
+          - target: nest
+            packages: >-
+              @nestjs/common@latest @nestjs/core@latest @nestjs/platform-express@latest
+              @nestjs/testing@latest @nestjs/swagger@latest
+          - target: all peers
+            packages: >-
+              zod@latest @nestjs/common@latest @nestjs/core@latest @nestjs/platform-express@latest
+              @nestjs/testing@latest @nestjs/swagger@latest reflect-metadata@latest rxjs@latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      # Changes package.json and the lockfile of this checkout only; nothing is pushed.
+      - name: Install the newest ${{ matrix.target }}
+        id: newest
+        run: pnpm add --save-dev ${{ matrix.packages }}
+
+      - name: Versions under test
+        run: pnpm list --depth 0 zod @nestjs/common @nestjs/core @nestjs/platform-express @nestjs/swagger reflect-metadata rxjs
+
+      - run: pnpm run typecheck
+      - run: pnpm run test
+      - run: pnpm run build
+
+      # The consumer projects get the versions under test (not whatever npm resolves from
+      # examples/basic-app): one --pin per package, read from this checkout's node_modules.
+      # @nestjs/swagger is pinned too, so basic-app also runs with the swagger integration loaded.
+      - name: Smoke-test the packed tarball
+        run: |
+          pnpm pack --pack-destination "$RUNNER_TEMP/package"
+          pins=()
+          for name in zod @nestjs/common @nestjs/core @nestjs/platform-express @nestjs/swagger reflect-metadata rxjs; do
+            version="$(NAME="$name" node -p 'require("./node_modules/" + process.env.NAME + "/package.json").version')"
+            pins+=(--pin "$name@$version")
+          done
+          echo "Pins: ${pins[*]}"
+          node scripts/smoke.mjs --tarball "$(ls "$RUNNER_TEMP"/package/*.tgz)" "${pins[@]}"
+
+      # A new major of a peer (or a new 0.x minor) is outside our peer range: say so loudly, even
+      # when everything above passed. Last, so it never hides a typecheck, test or smoke result;
+      # it runs whenever the newest versions were installed, also after a failure above.
+      - name: Peer ranges still cover the newest versions
+        if: ${{ !cancelled() && steps.newest.outcome == 'success' }}
+        run: |
+          # semver's own range check (handles ||, 0.x carets, prereleases). Run from outside the
+          # checkout: inside it, npx finds a `semver` in pnpm's node_modules and no binary for it.
+          satisfies() { (cd "$RUNNER_TEMP" && npx -y semver@7 -r "$1" "$2" > /dev/null); }
+          # The tool itself must work, so an install failure is not reported as "outside the range".
+          satisfies '^1.0.0' 1.2.3
+          outside=0
+          while IFS=$'\t' read -r name range; do
+            version="$(NAME="$name" node -p 'require("./node_modules/" + process.env.NAME + "/package.json").version')"
+            if satisfies "$range" "$version"; then
+              echo "$name@$version is inside $range"
+            else
+              echo "::warning::$name@$version is outside the peer range $range"
+              outside=$((outside + 1))
+            fi
+          done < <(node -e 'for (const [name, range] of Object.entries(require("./package.json").peerDependencies)) console.log(name + "\t" + range)')
+          if [ "$outside" -gt 0 ]; then
+            echo "::error::$outside newest peer version(s) are outside package.json peerDependencies"
+            exit 1
+          fi
+
+  report:
+    name: Report a failure
+    needs: canary
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the canary issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh label create canary --color FBCA04 --description 'Newest peer versions break the build' 2>/dev/null || true
+          existing="$(gh issue list --label canary --state open --json number --jq '.[0].number')"
+          body="The weekly canary failed against the newest peer versions: $RUN_URL"
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "$body"
+          else
+            gh issue create --label canary --title 'Canary: newest peer versions break nest-zod-kit' --body "$body"
+          fi

@@ -1,0 +1,38 @@
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 10
+    groups:
+      dev-dependencies:
+        dependency-type: development
+        update-types: [minor, patch]
+    commit-message:
+      prefix: chore
+      include: scope
+
+  # The example app's dependencies are what scripts/smoke.mjs installs next to the packed tarball.
+  - package-ecosystem: npm
+    directory: /examples/basic-app
+    schedule:
+      interval: weekly
+    groups:
+      example-app:
+        patterns: ['*']
+    commit-message:
+      prefix: chore
+      include: scope
+
+  # Workflows pin actions to a commit SHA with the version in a comment
+  # (`uses: owner/action@<sha> # v1.2.3`); Dependabot updates the SHA and the comment together.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ['*']
+    commit-message:
+      prefix: ci

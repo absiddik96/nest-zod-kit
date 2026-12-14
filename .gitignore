@@ -1,0 +1,16 @@
+node_modules
+dist
+coverage
+*.tgz
+*.log
+.DS_Store
+.env
+.env.*
+!.env.example
+
+# Claude Code: `.claude/rules/` holds the project's rules and is tracked. Personal settings,
+# local memory and worktrees are not.
+.claude/settings.local.json
+.claude/**/*.local.*
+.claude/worktrees/
+CLAUDE.local.md

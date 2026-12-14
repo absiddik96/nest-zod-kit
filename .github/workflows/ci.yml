@@ -1,0 +1,264 @@
+name: CI
+
+# The Release workflow runs when this one succeeds on `main` (workflow_run): keep the name `CI`.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Two Node.js floors:
+# - consumers: package.json `engines` (>=22.12). Only the packed tarball runs there (package-smoke),
+#   because the tarball is all an app installs.
+# - contributors: the dev toolchain needs 22.18+ (tsdown 0.23 wants ^22.18, ESLint 10 ^22.13), so
+#   lint, typecheck, tests and the build run on 22.18.0 and newer.
+
+jobs:
+  check:
+    name: Check (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22.18.0', '22', '24', '26']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Installs the pnpm version pinned in package.json `packageManager`.
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run format:check
+      - run: pnpm run lint
+      - run: pnpm run typecheck
+      - run: pnpm run type-coverage
+      - run: pnpm run test:coverage
+
+      # The same suite in a random order catches tests that depend on each other (shared @Dto
+      # names, module-level state). Reproduce locally with the seed in the step name.
+      - name: Tests in random order (seed ${{ github.run_id }})
+        run: pnpm exec vitest run --sequence.shuffle --sequence.seed=${{ github.run_id }}
+
+      - run: pnpm run build
+      - run: pnpm run check:package
+
+  # The suite always runs in one pinned zone (vitest.config.ts, Asia/Dhaka, UTC+6). This leg runs it
+  # on the other side of UTC, where the local date is often a different day from the UTC date, so
+  # code that reads local time where it should read UTC fails in one of the two.
+  time-zone:
+    name: Tests in ${{ matrix.tz }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        tz: [Pacific/Pago_Pago] # UTC−11, no daylight saving
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - run: pnpm run test
+        env:
+          TEST_TZ: ${{ matrix.tz }}
+
+  min-peers:
+    name: Lowest supported peers
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      # Records every OpenAPI document test/nest builds at the latest peers (the lockfile) …
+      - name: OpenAPI documents at the latest peers
+        run: pnpm exec vitest run test/nest
+        env:
+          OPENAPI_DUMP: ${{ runner.temp }}/openapi-latest.ndjson
+
+      # Pins zod, @nestjs/*, reflect-metadata and rxjs to the floors of package.json
+      # `peerDependencies` (rewrites package.json and the lockfile of this checkout only). The
+      # floors are read from package.json, so this job follows every change of a range.
+      - name: Install the lowest peer versions
+        run: |
+          node scripts/min-peers.mjs
+          pnpm install --no-frozen-lockfile
+
+      - run: pnpm run typecheck
+
+      # … and again at the floors, during the full suite. A swagger or zod release that changes a
+      # document without failing an assertion shows up in the comparison.
+      - run: pnpm run test
+        env:
+          OPENAPI_DUMP: ${{ runner.temp }}/openapi-floors.ndjson
+
+      - name: Compare the OpenAPI documents (latest vs lowest peers)
+        run: node scripts/compare-openapi-dumps.mjs "$RUNNER_TEMP/openapi-latest.ndjson" "$RUNNER_TEMP/openapi-floors.ndjson"
+
+  # Property-based suites (test/properties) with many more generated cases than the default run
+  # (`PBT_RUNS`). The first step uses a fixed seed (reproducible), the second a new seed per run,
+  # which keeps exploring; a failure prints the seed and the counterexample. Reproduce locally:
+  # PBT_RUNS=2000 PBT_SEED=<seed> pnpm exec vitest run test/properties
+  properties:
+    name: Property-based tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Properties (fixed seed)
+        run: pnpm exec vitest run test/properties
+        env:
+          PBT_RUNS: 2000
+          PBT_SEED: 42
+
+      - name: Properties (seed ${{ github.run_id }})
+        run: pnpm exec vitest run test/properties
+        env:
+          PBT_RUNS: 2000
+          PBT_SEED: ${{ github.run_id }}
+
+  # Every ```ts block of README.md and docs/*.md, type-checked and run against the packed tarball
+  # (scripts/docs-check.mjs; markers for blocks that cannot run are described there).
+  docs-code:
+    name: Docs code blocks
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run build
+
+      - name: Pack
+        run: pnpm pack --pack-destination "$RUNNER_TEMP/package"
+
+      - name: Type-check and run the docs' code blocks
+        run: node scripts/docs-check.mjs --tarball "$(ls "$RUNNER_TEMP"/package/*.tgz)"
+
+  package-smoke:
+    name: Package smoke (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        # 22.12.0 is the `engines` floor: require() of ES modules works without a flag from there on.
+        node: ['22.12.0', '24', '26']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      # Build and pack with the dev toolchain on a current Node.js …
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run build
+
+      # `pnpm pack`, not `npm pack`: `changeset publish` publishes with pnpm (package.json `packageManager`).
+      - name: Pack
+        run: pnpm pack --pack-destination "$RUNNER_TEMP/package"
+
+      # … then install the tarball into fixture consumers on the Node.js under test (npm only).
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Smoke-test the tarball
+        run: |
+          node --version
+          node scripts/smoke.mjs --tarball "$(ls "$RUNNER_TEMP"/package/*.tgz)"
+
+  # The docs promise that the published types work on TypeScript 5.4 to 7 (README "Requirements",
+  # docs/installation.md). package-smoke uses examples/basic-app's TypeScript (6.0); this job runs the
+  # same cases with other versions. The smoke script skips what a version cannot do (cjs-nodenext
+  # before 5.8, cjs-node10 on 7) and passes `--ignoreDeprecations 6.0` to node10 on 6.
+  typescript-smoke:
+    name: Package smoke (TypeScript ${{ matrix.typescript }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        typescript: ['5.4', '5.5', '5.9', '7']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run build
+
+      - name: Pack
+        run: pnpm pack --pack-destination "$RUNNER_TEMP/package"
+
+      - name: Smoke-test the tarball with TypeScript ${{ matrix.typescript }}
+        run: node scripts/smoke.mjs --tarball "$(ls "$RUNNER_TEMP"/package/*.tgz)" --pin "typescript@${{ matrix.typescript }}"

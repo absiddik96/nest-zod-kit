@@ -1,0 +1,134 @@
+name: Release
+
+# Runs only after CI has passed for a push to `main`, on exactly the commit CI tested.
+# With pending changesets it opens or updates the "Version packages" pull request; once that pull
+# request is merged (and CI is green again) it publishes to npm through trusted publishing (OIDC).
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+# Never run two releases at once, and never cancel one halfway through a publish.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  release:
+    name: Version or publish
+    # A green CI run of a push to `main` of this repository. `head_branch` alone is not enough: a
+    # pull request from a fork's branch named `main` has the same head_branch.
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write # commit version bumps, push tags, create GitHub releases
+      pull-requests: write # open the "Version packages" pull request
+      id-token: write # npm trusted publishing (OIDC) and provenance
+    steps:
+      # changesets/action bases the version commit and the release tags on GITHUB_SHA, which for
+      # workflow_run is the tip of `main` when this run started. If `main` has moved on since CI
+      # tested `head_sha`, skip: the CI run of the newer commit triggers its own release run.
+      - name: Check that the tested commit is still the tip of main
+        id: tip
+        env:
+          TESTED_SHA: ${{ github.event.workflow_run.head_sha }}
+          MAIN_SHA: ${{ github.sha }}
+        run: |
+          if [ "$TESTED_SHA" = "$MAIN_SHA" ]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Skipping: CI passed for $TESTED_SHA, but main is now at $MAIN_SHA. The CI run of the newer commit releases it."
+            echo "current=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - if: steps.tip.outputs.current == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+          # changesets/action pushes through the GitHub API with its own token.
+          persist-credentials: false
+
+      # npm provenance and trusted publishing need package.json `repository.url` to point at this
+      # repository; fail before doing anything else if it does not. The URL is normalised (git+,
+      # protocol, user, `.git`, case) and must EQUAL github.com/<owner>/<repo>: a prefix match would
+      # let `acme/nest-zod-kit-legacy` pass for `acme/nest-zod-kit`.
+      - name: Check package.json repository
+        if: steps.tip.outputs.current == 'true'
+        env:
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            const { repository } = JSON.parse(readFileSync("package.json", "utf8"));
+            const url = typeof repository === "string" ? repository : repository?.url;
+            const expected = `github.com/${process.env.REPOSITORY}`;
+            if (!url) {
+              console.error(`::error::package.json has no "repository". npm provenance and trusted publishing need it. Add "repository": { "type": "git", "url": "git+https://${expected}.git" } (and "homepage", "bugs") before releasing.`);
+              process.exit(1);
+            }
+            // git+https://github.com/o/r.git, git@github.com:o/r.git, ssh://git@github.com/o/r,
+            // github:o/r and o/r (npm shorthands) all become github.com/o/r.
+            const normalise = (value) =>
+              value
+                .trim()
+                .toLowerCase()
+                .replace(/^git\+/, "")
+                .replace(/^[a-z]+:\/\//, "")
+                .replace(/^[^@/]+@/, "")
+                .replace(/^github\.com:/, "github.com/")
+                .replace(/^github:/, "github.com/")
+                .replace(/^(?![^/]+\.[^/]+\/)/, "github.com/")
+                .replace(/\/+$/, "")
+                .replace(/\.git$/, "");
+            if (normalise(url) !== normalise(expected)) {
+              console.error(`::error::package.json repository.url is "${url}", but this workflow runs in ${process.env.REPOSITORY}. npm rejects provenance from a different repository.`);
+              process.exit(1);
+            }
+          '
+
+      - if: steps.tip.outputs.current == 'true'
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      # No `registry-url`: it would write an .npmrc that reads NODE_AUTH_TOKEN, and there is no token
+      # here. The default registry is npmjs.org, and pnpm authenticates the publish through OIDC.
+      - if: steps.tip.outputs.current == 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          # No `cache: pnpm`: this job can push and publish (contents and id-token write), and a
+          # cache entry can be written by any workflow run of the repository. Install from the
+          # registry, checked against the lockfile.
+
+      # No dependency install scripts in a job that holds id-token and contents write. The build
+      # (tsdown) needs none; the one allowed script (@swc/core) is for the tests, which CI has run.
+      - if: steps.tip.outputs.current == 'true'
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      # With pending changesets: opens or updates the "Version packages" pull request.
+      # Without (that pull request was merged): runs `pnpm run release` (build, then `changeset publish`).
+      # changeset publish uses the package manager from `packageManager`, so `pnpm publish` uploads
+      # the package and exchanges the workflow's OIDC token with npm (no NPM_TOKEN).
+      #
+      # RELEASE_TOKEN (optional): a fine-grained personal access token with Contents and Pull
+      # requests read and write on this repository. A pull request opened with the default
+      # GITHUB_TOKEN does not trigger CI, so without it the "Version packages" pull request shows no
+      # checks until someone pushes to it. Do not store a GitHub App installation token here: it
+      # expires after an hour. To use a GitHub App, mint the token in this job instead
+      # (actions/create-github-app-token, pinned by SHA, with the app id and private key as secrets)
+      # and pass its output as `github-token`.
+      - if: steps.tip.outputs.current == 'true'
+        uses: changesets/action@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
+        with:
+          github-token: ${{ secrets.RELEASE_TOKEN || github.token }}
+          publish-script: pnpm run release
+          commit-message: 'chore: version packages'
+          pr-title: Version packages
