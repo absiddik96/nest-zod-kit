@@ -112,7 +112,7 @@
     "provenance": true
   },
   "devDependencies": {
-    "@apollo/server": "^5.5.4",
+    "@apollo/server": "^5.5.5",
     "@arethetypeswrong/cli": "^0.18.5",
     "@as-integrations/express5": "^1.1.2",
     "@changesets/cli": "^3.1.0",
